@@ -1,0 +1,101 @@
+name: Ubuntu Desktop & Browser Testing Environment
+
+on:
+  workflow_dispatch:
+    inputs:
+      auto_setup:
+        description: 'نصب خودکار XFCE و Chrome هنگام شروع؟'
+        type: boolean
+        default: true
+      session_minutes:
+        description: 'مدت زمان روشن ماندن سرور (دقیقه - حداکثر 360)'
+        type: string
+        default: '360'
+      rdp_username:
+        description: 'نام کاربری ورود به دسکتاپ XRDP'
+        type: string
+        default: 'milad'
+      rdp_password:
+        description: 'رمز عبور ورود به دسکتاپ XRDP'
+        type: string
+        default: 'runner1234'
+
+jobs:
+  run-environment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Connect to Tailscale
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          if [ -z "$TS_AUTHKEY" ]; then
+            echo "❌ خطا: سکرت TAILSCALE_AUTHKEY در تنظیمات ریپازیتوری تعریف نشده است."
+            exit 1
+          fi
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="github-xfce-${{ github.run_id }}" --accept-dns=false
+
+      - name: Install XFCE Desktop
+        if: ${{ github.event.inputs.auto_setup == 'true' }}
+        env:
+          RDP_USERNAME: ${{ github.event.inputs.rdp_username }}
+          RDP_PASSWORD: ${{ github.event.inputs.rdp_password }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: |
+          if [ -n "$CF_API_TOKEN" ]; then
+            echo "CF_API_TOKEN=${CF_API_TOKEN}" | sudo tee -a /etc/environment >/dev/null
+            echo "export CF_API_TOKEN=\"${CF_API_TOKEN}\"" | sudo tee /etc/profile.d/cf_token.sh >/dev/null
+            sudo chmod 644 /etc/profile.d/cf_token.sh
+          fi
+          python3 scripts/1_install_xfce.py
+
+      - name: Install Google Chrome
+        if: ${{ github.event.inputs.auto_setup == 'true' }}
+        run: python3 scripts/2_install_chrome.py
+
+      - name: Show RDP Connection Details
+        run: |
+          TS_IP=$(tailscale ip -4)
+          echo "========================================================"
+          echo "✅ مشخصات اتصال به دسکتاپ از طریق RDP (Tailscale):"
+          echo "--------------------------------------------------------"
+          echo "Computer / IP : ${TS_IP}"
+          echo "Port          : 3389"
+          echo "Username      : ${{ github.event.inputs.rdp_username }}"
+          echo "Password      : ${{ github.event.inputs.rdp_password }}"
+          echo "========================================================"
+
+      - name: Start Interactive Terminal (Web & SSH)
+        uses: mxschmitt/action-tmate@v3
+        with:
+          detached: true
+
+      - name: Keep Environment Alive
+        run: |
+          MINUTES="${{ github.event.inputs.session_minutes }}"
+          if [ "$MINUTES" -gt 360 ]; then MINUTES=360; fi
+          SECONDS_TOTAL=$((MINUTES * 60))
+          echo "سرور تا ${MINUTES} دقیقه روشن می‌ماند. برای توقف دستی: touch /tmp/stop_server"
+          ELAPSED=0
+          while [ $ELAPSED -lt $SECONDS_TOTAL ]; do
+            if [ -f /tmp/stop_server ]; then
+              echo "دستور توقف دریافت شد."
+              break
+            fi
+            sleep 10
+            ELAPSED=$((ELAPSED + 10))
+          done
+
+      - name: Disconnect Tailscale
+        if: always()
+        run: sudo tailscale logout || true
